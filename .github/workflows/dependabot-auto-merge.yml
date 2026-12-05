@@ -2,6 +2,10 @@
 # Docker repositories). The merge happens only once all required status checks
 # pass (configured in the branch protection / ruleset of the default branch).
 # Major updates are left for manual review.
+# AUTOMERGE_TOKEN (Dependabot secret, fine-grained PAT with contents and
+# pull-requests write access): merges made with it trigger the push workflow,
+# so the update is published immediately. Without it, GITHUB_TOKEN is used and
+# the update is published with the next scheduled rebuild.
 name: Dependabot auto-merge
 
 on: pull_request
@@ -25,4 +29,4 @@ jobs:
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN || secrets.GITHUB_TOKEN }}
