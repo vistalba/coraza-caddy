@@ -3,6 +3,7 @@
 # - pull request:          build all platforms + security scan, no push
 # - push to default branch: build, push and scan
 # - weekly schedule:        rebuild without cache to pick up OS/package updates
+#                            (Thursday 23:45 Europe/Zurich)
 name: Docker
 
 on:
@@ -10,7 +11,11 @@ on:
   push:
     branches: [main, master]
   schedule:
-    - cron: "0 3 * * 1"
+    # GitHub cron runs in UTC. Both entries target Thursday 23:45 Europe/Zurich:
+    # 22:45 UTC in winter (CET), 21:45 UTC in summer (CEST). The gate job below
+    # lets only the entry matching the current Zurich offset continue.
+    - cron: "45 22 * * 4"
+    - cron: "45 21 * * 4"
   workflow_dispatch:
 
 env:
@@ -25,8 +30,36 @@ permissions:
   contents: read
 
 jobs:
+  gate:
+    name: Schedule gate
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Check Zurich time offset
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
+        run: |
+          if [ "$EVENT" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          case "$(TZ=Europe/Zurich date +%z)" in
+            +0100) expected="45 22 * * 4" ;;
+            +0200) expected="45 21 * * 4" ;;
+          esac
+          if [ "$CRON" = "$expected" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping: '$CRON' is not 23:45 Europe/Zurich today."
+          fi
+
   build:
     name: Build
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
