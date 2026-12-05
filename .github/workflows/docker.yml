@@ -1,12 +1,17 @@
 # Build, scan and publish the Docker image (identical in all Docker repositories,
 # only the env block below differs).
+#
 # Order: build amd64 test image -> smoke test (.github/smoke-test.sh, if present)
 #        -> security scan -> build all platforms (push only on default branch).
 # A failing smoke test stops the run, so a broken image is never published.
-# - pull request:          test, scan and build all platforms, no push
+#
+# Triggers:
+# - pull request:           test, scan and build all platforms, no push
 # - push to default branch: test, scan, build and push
-# - weekly schedule:        rebuild without cache to pick up OS/package updates
-#                            (Thursday 23:45 Europe/Zurich)
+# - weekly schedule:        rebuild without cache (Thursday 23:45 Europe/Zurich)
+# - daily schedule:         scan the published image for fixable CRITICAL/HIGH
+#                           OS package vulnerabilities; if any are found, rebuild
+#                           without cache and push only if the rebuild fixes some
 name: Docker
 
 on:
@@ -14,12 +19,20 @@ on:
   push:
     branches: [main, master]
   schedule:
-    # GitHub cron runs in UTC. Both entries target Thursday 23:45 Europe/Zurich:
-    # 22:45 UTC in winter (CET), 21:45 UTC in summer (CEST). The gate job below
-    # lets only the entry matching the current Zurich offset continue.
+    # GitHub cron runs in UTC. Weekly rebuild, Thursday 23:45 Europe/Zurich:
+    # 22:45 UTC in winter (CET), 21:45 UTC in summer (CEST). The plan job lets
+    # only the entry matching the current Zurich offset continue.
     - cron: "45 22 * * 4"
     - cron: "45 21 * * 4"
+    # Daily security check of the published image.
+    - cron: "15 4 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "build = normal build; security = run the daily OS security check now"
+        type: choice
+        options: [build, security]
+        default: build
 
 env:
   IMAGE: vistalba/coraza-caddy
@@ -33,43 +46,80 @@ permissions:
   contents: read
 
 jobs:
-  gate:
-    name: Schedule gate
+  plan:
+    name: Plan
     runs-on: ubuntu-latest
     outputs:
-      run: ${{ steps.check.outputs.run }}
+      run: ${{ steps.plan.outputs.run }}
+      mode: ${{ steps.plan.outputs.mode }}
+      published_vulns: ${{ steps.count.outputs.count }}
     steps:
-      - name: Check Zurich time offset
-        id: check
+      - name: Decide what to run
+        id: plan
         env:
           EVENT: ${{ github.event_name }}
           CRON: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ inputs.mode }}
         run: |
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_MODE" = "security" ]; then
+            echo "run=check" >> "$GITHUB_OUTPUT"; echo "mode=security" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           if [ "$EVENT" != "schedule" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "mode=build" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$CRON" = "15 4 * * *" ]; then
+            echo "run=check" >> "$GITHUB_OUTPUT"; echo "mode=security" >> "$GITHUB_OUTPUT"; exit 0
           fi
           case "$(TZ=Europe/Zurich date +%z)" in
             +0100) expected="45 22 * * 4" ;;
             +0200) expected="45 21 * * 4" ;;
           esac
           if [ "$CRON" = "$expected" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "mode=rebuild" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "Skipping: '$CRON' is not 23:45 Europe/Zurich today."
           fi
 
+      - name: Scan published image (OS packages)
+        if: steps.plan.outputs.run == 'check'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PKG_TYPES: os
+        with:
+          image-ref: docker.io/${{ env.IMAGE }}:latest
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+          format: json
+          output: published.json
+
+      - name: Count fixable vulnerabilities
+        id: count
+        if: steps.plan.outputs.run == 'check'
+        run: |
+          if [ -s published.json ]; then
+            count=$(jq '[.Results[]?.Vulnerabilities[]? | .VulnerabilityID + .PkgName] | unique | length' published.json)
+          else
+            count=999999   # published image could not be scanned: rebuild
+          fi
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "Fixable CRITICAL/HIGH OS vulnerabilities in published image: $count"
+          [ "$count" -gt 0 ] || echo "Nothing to fix, no rebuild needed."
+
   build:
     name: Build
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+    needs: plan
+    if: needs.plan.outputs.run == 'true' || (needs.plan.outputs.run == 'check' && needs.plan.outputs.published_vulns != '0')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write
     env:
+      MODE: ${{ needs.plan.outputs.mode }}
       # Publish only from the default branch, never from pull requests or other branches.
-      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+      DEFAULT_BRANCH: ${{ github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+      NO_CACHE: ${{ github.event_name == 'schedule' || needs.plan.outputs.mode == 'security' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -90,7 +140,7 @@ jobs:
           context: .
           platforms: linux/amd64
           pull: true
-          no-cache: ${{ github.event_name == 'schedule' }}
+          no-cache: ${{ env.NO_CACHE == 'true' }}
           load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -117,21 +167,51 @@ jobs:
           sarif_file: trivy-results.sarif
           category: trivy
 
+      - name: Scan rebuilt image (OS packages)
+        if: env.MODE == 'security'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PKG_TYPES: os
+        with:
+          image-ref: test:${{ steps.vars.outputs.sha_short }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+          format: json
+          output: rebuilt.json
+
+      - name: Decide whether to publish
+        id: publish
+        env:
+          PUBLISHED_VULNS: ${{ needs.plan.outputs.published_vulns }}
+        run: |
+          publish="$DEFAULT_BRANCH"
+          if [ "$MODE" = "security" ]; then
+            rebuilt=$(jq '[.Results[]?.Vulnerabilities[]? | .VulnerabilityID + .PkgName] | unique | length' rebuilt.json)
+            echo "Fixable CRITICAL/HIGH OS vulnerabilities: published=$PUBLISHED_VULNS, rebuilt=$rebuilt"
+            if [ "$rebuilt" -ge "$PUBLISHED_VULNS" ]; then
+              echo "Rebuild does not fix anything (yet), not publishing."
+              publish=false
+            fi
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
       - name: Login to Docker Hub
-        if: env.PUBLISH == 'true'
+        if: steps.publish.outputs.publish == 'true'
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build all platforms and push
+        if: env.MODE != 'security' || steps.publish.outputs.publish == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ env.PLATFORMS }}
           pull: true
-          no-cache: ${{ github.event_name == 'schedule' }}
-          push: ${{ env.PUBLISH == 'true' }}
+          no-cache: ${{ env.NO_CACHE == 'true' }}
+          push: ${{ steps.publish.outputs.publish == 'true' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           tags: |
