@@ -27,6 +27,12 @@ on:
     # Daily security check of the published image.
     - cron: "15 4 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "build = normal build; security = run the daily OS security check now"
+        type: choice
+        options: [build, security]
+        default: build
 
 env:
   IMAGE: vistalba/coraza-caddy
@@ -53,7 +59,11 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           CRON: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ inputs.mode }}
         run: |
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_MODE" = "security" ]; then
+            echo "run=check" >> "$GITHUB_OUTPUT"; echo "mode=security" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           if [ "$EVENT" != "schedule" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; echo "mode=build" >> "$GITHUB_OUTPUT"; exit 0
           fi
@@ -109,7 +119,7 @@ jobs:
       MODE: ${{ needs.plan.outputs.mode }}
       # Publish only from the default branch, never from pull requests or other branches.
       DEFAULT_BRANCH: ${{ github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
-      NO_CACHE: ${{ github.event_name == 'schedule' }}
+      NO_CACHE: ${{ github.event_name == 'schedule' || needs.plan.outputs.mode == 'security' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
