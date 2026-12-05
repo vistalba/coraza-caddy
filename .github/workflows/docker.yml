@@ -1,0 +1,139 @@
+# Build, scan and publish the Docker image (identical in all Docker repositories,
+# only the env block below differs).
+# Order: build amd64 test image -> smoke test (.github/smoke-test.sh, if present)
+#        -> security scan -> build all platforms (push only on default branch).
+# A failing smoke test stops the run, so a broken image is never published.
+# - pull request:          test, scan and build all platforms, no push
+# - push to default branch: test, scan, build and push
+# - weekly schedule:        rebuild without cache to pick up OS/package updates
+#                            (Thursday 23:45 Europe/Zurich)
+name: Docker
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  schedule:
+    # GitHub cron runs in UTC. Both entries target Thursday 23:45 Europe/Zurich:
+    # 22:45 UTC in winter (CET), 21:45 UTC in summer (CEST). The gate job below
+    # lets only the entry matching the current Zurich offset continue.
+    - cron: "45 22 * * 4"
+    - cron: "45 21 * * 4"
+  workflow_dispatch:
+
+env:
+  IMAGE: vistalba/coraza-caddy
+  PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Schedule gate
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Check Zurich time offset
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
+        run: |
+          if [ "$EVENT" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          case "$(TZ=Europe/Zurich date +%z)" in
+            +0100) expected="45 22 * * 4" ;;
+            +0200) expected="45 21 * * 4" ;;
+          esac
+          if [ "$CRON" = "$expected" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping: '$CRON' is not 23:45 Europe/Zurich today."
+          fi
+
+  build:
+    name: Build
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      # Publish only from the default branch, never from pull requests or other branches.
+      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Get short SHA
+        id: vars
+        run: echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build test image (amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: test:${{ steps.vars.outputs.sha_short }}
+
+      - name: Smoke test
+        if: hashFiles('.github/smoke-test.sh') != ''
+        run: bash .github/smoke-test.sh "test:${{ steps.vars.outputs.sha_short }}"
+
+      - name: Security scan (report only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: test:${{ steps.vars.outputs.sha_short }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+          format: sarif
+          output: trivy-results.sarif
+
+      - name: Upload scan results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v4
+        continue-on-error: true
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+
+      - name: Login to Docker Hub
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build all platforms and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
+          push: ${{ env.PUBLISH == 'true' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.vars.outputs.sha_short }}

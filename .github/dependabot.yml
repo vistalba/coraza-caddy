@@ -1,0 +1,31 @@
+# Dependabot configuration (identical in all Docker repositories).
+# - docker:         updates base images referenced in FROM lines
+# - github-actions: updates actions used in workflows
+# Packages installed inside the image (apk/apt/pip/...) are kept current
+# by the weekly no-cache rebuild in .github/workflows/docker.yml.
+version: 2
+
+updates:
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: daily
+      time: "05:00"
+      timezone: Europe/Zurich
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      docker-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: daily
+      time: "05:00"
+      timezone: Europe/Zurich
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns: ["*"]
