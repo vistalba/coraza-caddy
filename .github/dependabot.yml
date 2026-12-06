@@ -12,6 +12,8 @@ updates:
       interval: daily
       time: "05:00"
       timezone: Europe/Zurich
+    cooldown:
+      default-days: 0   # no waiting period for new versions (default: 3 days)
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -24,6 +26,8 @@ updates:
       interval: daily
       time: "05:00"
       timezone: Europe/Zurich
+    cooldown:
+      default-days: 0   # no waiting period for new versions (default: 3 days)
     commit-message:
       prefix: "chore(ci)"
     groups:
